@@ -11,7 +11,7 @@
   --bg:#0b18c7;
   --bg2:#121fdc;
   --panel:#ffffff;
-  --panel-soft:#eef2ff
+  --panel-soft:#eef2ff;
   --text:#111318;
   --muted:#5a6474;
   --line:#d8dcef;
@@ -819,13 +819,18 @@ result.utmSource = query.get('utm_source') || '';
 result.utmMedium = query.get('utm_medium') || '';
 result.utmCampaign = query.get('utm_campaign') || '';
 result.utmContent = query.get('utm_content') || '';
-result.abVariant = result.utmContent || 'unknown'; ['name','birthYear','region','district','affiliation','contact','q1','q2','q3'].forEach(k=>result[k]=(e[k]&&e[k].value||'').trim()); if(!e.affiliationDetail.disabled && e.affiliationDetail.value.trim()) result.affiliation+=' ('+e.affiliationDetail.value.trim()+')'; result.affiliationType=e.affiliation.value; result.affiliationDetail=e.affiliationDetail.disabled?'':e.affiliationDetail.value.trim(); result.aiConsent=e.aiConsent.checked; result.privacyConsent=e.privacyConsent.checked; return result;}
-function resetForm(){form.reset(); updateDistrict(); updateAffiliation(); $$('.count').forEach(x=>x.textContent='0자'); $('#success').hidden=true; $('#formFooter').hidden=false; $('#progressWrap').hidden=false; completed=false; token=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():Date.now().toString(36)+'-'+Math.random().toString(36).slice(2); showStep(0);} 
+if(typeof QA_MODE!=='undefined'&&QA_MODE){result.utmSource='QA-TEST';result.utmMedium='QA-TEST';result.utmCampaign='QA-TEST';result.utmContent='QA-TEST';}
+result.abVariant = result.utmContent || 'unknown';
+// 접수 서버는 UTM 4개 값이 모두 있어야 저장합니다. 광고 링크 없이 직접 들어온 경우 'direct'/'none'으로 채웁니다.
+if(!result.utmSource) result.utmSource='direct'; ['utmMedium','utmCampaign','utmContent'].forEach(k=>{if(!result[k]) result[k]='none';}); ['name','birthYear','region','district','affiliation','contact','q1','q2','q3'].forEach(k=>result[k]=(e[k]&&e[k].value||'').trim()); if(!e.affiliationDetail.disabled && e.affiliationDetail.value.trim()) result.affiliation+=' ('+e.affiliationDetail.value.trim()+')'; result.affiliationType=e.affiliation.value; result.affiliationDetail=e.affiliationDetail.disabled?'':e.affiliationDetail.value.trim(); result.aiConsent=e.aiConsent.checked; result.privacyConsent=e.privacyConsent.checked; return result;}
+function resetForm(){form.reset(); updateDistrict(); updateAffiliation(); $$('.count').forEach(x=>x.textContent='0자'); $('#success').hidden=true; $('#formFooter').hidden=false; $('#progressWrap').hidden=false; completed=false; token=newToken(); clearDraft(); showStep(0);}
+const QA_MODE=new URLSearchParams(location.search).get('qa')==='1';
+function newToken(){const id=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2); return (QA_MODE?'TEST-':'')+id;} 
 let lastTrigger=null;
 function start(ev){
   if(ev){ev.preventDefault();lastTrigger=ev.currentTarget;}
   if(CONFIG.live&&!CONFIG.open) return;
-  if(!token||completed) resetForm();
+  if(!token||completed){const d=!completed&&readDraft(); if(d){resetForm(); applyDraft(d); writeDraft({pending:!!d.pending}); showStep(0);} else resetForm();}
   if(!dlg.hasAttribute('open')){
     try { if(typeof dlg.showModal!=='function') throw new Error('dialog fallback'); dlg.showModal(); }
     catch(err){dlg.setAttribute('open','');dlg.classList.add('fallback-open');}
@@ -833,6 +838,7 @@ function start(ev){
   }
   if(!completed) showStep(step);
   checkBackend();
+  resumePending();
 }
 $$('.apply').forEach(b=>b.addEventListener('click',start));
 function close(){
@@ -845,12 +851,13 @@ function close(){
   if(lastTrigger)lastTrigger.focus({preventScroll:true});
 } $('#closeForm').addEventListener('click',close); dlg.addEventListener('cancel',ev=>{if(sending) ev.preventDefault();}); dlg.addEventListener('close',()=>document.body.classList.remove('modalopen')); $('#prev').addEventListener('click',()=>{if(!sending){if(step===0) close(); else showStep(step-1);}}); $('#done').addEventListener('click',close);
 function complete(res){sending=false; $('#next').disabled=false; $('#prev').disabled=false; $('#closeForm').disabled=false; completed=true; $$('.formbody').forEach(x=>x.hidden=true); $('#formFooter').hidden=true; $('#progressWrap').hidden=true; clearError(); $('#success').hidden=false; $('#successTitle').textContent=CONFIG.live?'신청이 완료되었습니다!':'제출 테스트가 완료되었습니다!'; $('#successMessage').textContent=CONFIG.live?'소중한 이야기를 들려주셔서 감사합니다. 접수번호를 보관해 주세요.':'미리보기 모드입니다. 입력한 정보는 전송되거나 저장되지 않았습니다.'; $('#receipt').textContent=CONFIG.live?res.receipt:''; form.reset(); updateDistrict(); updateAffiliation(); $('#reviewContent').textContent=''; dlg.scrollTop=0; $('#done').focus();}
-function setSending(isSending){
+// ── 제출 상태 표시 ─────────────────────────────────────────────
+function setSending(isSending,label){
   sending=isSending;
   $('#next').disabled=isSending;
   $('#prev').disabled=isSending;
   $('#closeForm').disabled=isSending;
-  $('#next').textContent=isSending?'접수 확인 중…':'지원서 제출하기';
+  $('#next').textContent=isSending?(label||'접수 중…'):'지원서 제출하기';
 }
 function jsonp(params, timeoutMs=12000){
   return new Promise((resolve,reject)=>{
@@ -860,12 +867,14 @@ function jsonp(params, timeoutMs=12000){
     const tid=setTimeout(()=>finish(new Error('시간 초과')),timeoutMs);
     function finish(err,data){
       if(done)return;
-      done=true;clearTimeout(tid);delete window[cb];script.remove();
+      done=true;clearTimeout(tid);
+      // 늦게 도착한 응답이 오류를 내지 않도록 콜백은 비워 둔 채 남겨 둡니다.
+      window[cb]=function(){};script.remove();
       if(err)reject(err);else resolve(data);
     }
     window[cb]=data=>finish(null,data);
     script.onerror=()=>finish(new Error('서버 응답 실패'));
-    script.src=API_URL+'?'+new URLSearchParams({...params,callback:cb,ts:String(Date.now())}).toString();
+    script.src=API_URL+'?'+new URLSearchParams(Object.assign({},params,{callback:cb,ts:String(Date.now())})).toString();
     document.head.appendChild(script);
   });
 }
@@ -899,48 +908,141 @@ async function checkBackend(){
   return ok;
 }
 function sleep(ms){return new Promise(resolve=>setTimeout(resolve,ms));}
-async function waitForReceipt(receiptToken){
-  // Only an opaque, random token is passed through GET; personal answers are never in a URL.
-  for(let i=0;i<7;i++){
-    if(i)await sleep(1800);
-    try{
-      const result=await jsonp({mode:'receipt',token:receiptToken},9000);
-      if(result&&result.saved&&result.receipt)return result;
-    }catch(err){/* transient check errors: continue verifying */}
-  }
-  throw new Error('접수번호를 아직 확인할 수 없습니다. 중복 접수를 피하기 위해 먼저 운영팀에 문의해 주세요.');
+
+// ── 작성 중인 지원서 임시 보관 (제출 실패·새로고침·인앱 브라우저 종료 대비) ──
+const DRAFT_KEY='noai-draft-v1', DRAFT_TTL=14*24*60*60*1000;
+function readDraft(){try{const d=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null'); if(!d||!d.token||Date.now()-d.savedAt>DRAFT_TTL){localStorage.removeItem(DRAFT_KEY);return null;} return d;}catch(err){return null;}}
+function writeDraft(extra){
+  if(completed||!token)return;
+  try{
+    const fields={};
+    form.querySelectorAll('input[name], select[name], textarea[name]').forEach(el=>{
+      if(el.type==='radio'){if(el.checked)fields[el.name]=el.value;}
+      else if(el.type==='checkbox'){fields[el.name]=el.checked;}
+      else fields[el.name]=el.value;
+    });
+    const prev=readDraft()||{};
+    localStorage.setItem(DRAFT_KEY,JSON.stringify(Object.assign({pending:prev.token===token?!!prev.pending:false},extra||{},{token,savedAt:Date.now(),fields})));
+  }catch(err){/* 저장소를 쓸 수 없는 브라우저: 화면의 입력값은 그대로 유지됩니다 */}
 }
+function clearDraft(){try{localStorage.removeItem(DRAFT_KEY);}catch(err){}}
+function applyDraft(d){
+  const f=d.fields||{};
+  ['name','birthYear','region','contact'].forEach(k=>{if(e[k]&&f[k]!=null)e[k].value=f[k];});
+  updateDistrict(); if(f.district!=null)e.district.value=f.district;
+  $$('input[name="affiliation"]').forEach(r=>{r.checked=(r.value===f.affiliation);});
+  updateAffiliation(); if(f.affiliationDetail!=null&&!e.affiliationDetail.disabled)e.affiliationDetail.value=f.affiliationDetail;
+  ['q1','q2','q3'].forEach(k=>{const ta=e[k]; if(ta&&f[k]!=null){ta.value=f[k]; ta.dispatchEvent(new Event('input'));}});
+  if(typeof f.aiConsent==='boolean')e.aiConsent.checked=f.aiConsent;
+  if(typeof f.privacyConsent==='boolean')e.privacyConsent.checked=f.privacyConsent;
+  token=d.token;
+}
+let draftTimer=null;
+function scheduleDraft(){clearTimeout(draftTimer);draftTimer=setTimeout(()=>writeDraft(),400);}
+form.addEventListener('input',scheduleDraft); form.addEventListener('change',scheduleDraft);
+window.addEventListener('pagehide',()=>{if(!completed)writeDraft();});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&!completed)writeDraft();});
+
+// ── 접수 확인 ──────────────────────────────────────────────────
+// 결과: {saved:true, receipt} = DB 저장 확인 / {saved:false} = 서버가 '없음'이라고 답함 / null = 네트워크 문제로 확인 불가
+async function checkReceipt(receiptToken,timeoutMs=8000){
+  try{
+    const r=await jsonp({mode:'receipt',token:receiptToken},timeoutMs);
+    if(r&&r.saved&&r.receipt)return {saved:true,receipt:r.receipt};
+    if(r&&r.saved===false)return {saved:false};
+  }catch(err){}
+  return null;
+}
+async function waitForReceipt(receiptToken,deadline){
+  let last=null;
+  for(let i=0;Date.now()<deadline;i++){
+    if(i)await sleep(Math.min(1500+i*500,4000));
+    const left=deadline-Date.now(); if(left<1000)break;
+    last=await checkReceipt(receiptToken,Math.min(8000,left));
+    if(last&&last.saved)return last;
+  }
+  return last;
+}
+// 1차 전송: 읽을 수 있는 응답(CORS)으로 보내서 서버의 저장 성공/거절 사유를 바로 확인합니다.
+async function postReadable(data,timeoutMs){
+  const ctrl=(typeof AbortController==='function')?new AbortController():null;
+  let timer=null;
+  try{
+    const req=fetch(API_URL,{method:'POST',credentials:'omit',body:new URLSearchParams({payload:JSON.stringify(data)}),signal:ctrl?ctrl.signal:undefined});
+    const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>{if(ctrl)ctrl.abort();reject(new Error('timeout'));},timeoutMs);});
+    const res=await Promise.race([req,timeout]);
+    const json=await Promise.race([res.json(),timeout]);
+    if(json&&json.ok&&json.receipt)return {kind:'ok',receipt:json.receipt};
+    if(json&&json.ok===false)return {kind:'rejected',message:json.message||json.error||''};
+    return {kind:'unknown'};
+  }catch(err){return {kind:'unknown'};}
+  finally{clearTimeout(timer);}
+}
+// 2차 전송: fetch가 막히는 인앱 브라우저용 — 숨은 iframe으로 일반 form POST (같은 토큰이라 중복 저장되지 않음)
+function postViaFrame(data,timeoutMs){
+  return new Promise(resolve=>{
+    const name='noai_frame_'+Math.random().toString(36).slice(2);
+    const frame=document.createElement('iframe'); frame.name=name; frame.title='submit'; frame.style.display='none'; frame.setAttribute('aria-hidden','true');
+    const f=document.createElement('form'); f.method='POST'; f.action=API_URL; f.target=name; f.acceptCharset='UTF-8'; f.style.display='none';
+    const input=document.createElement('input'); input.type='hidden'; input.name='payload'; input.value=JSON.stringify(data); f.appendChild(input);
+    let done=false; const finish=()=>{if(done)return;done=true;clearTimeout(t);setTimeout(()=>{frame.remove();f.remove();},1000);resolve();};
+    const t=setTimeout(finish,timeoutMs);
+    frame.addEventListener('load',finish);
+    document.body.appendChild(frame); document.body.appendChild(f);
+    try{f.submit();}catch(err){finish();}
+  });
+}
+class SubmitError extends Error{}
+const KEEP='작성하신 내용은 그대로 남아 있어요.';
+const RETRY_SAFE='같은 지원서는 한 번만 접수되니 [지원서 제출하기]를 다시 눌러 주세요.';
 async function submit(){
   for(let i=0;i<3;i++){
     if(!valid(i)){
       if(step!==i){showStep(i);valid(i);}return;
     }
   }
-  const ok=await checkBackend();
-  if(!ok){fail('접수 서버 연결이 확인되지 않았습니다. 운영자에게 문의해 주세요.');return;}
   const data=getData();
-  setSending(true);
+  setSending(true,'접수 중…');
   clearError();
+  writeDraft({pending:true});
+  const deadline=Date.now()+45000; // 사용자가 기다리는 최대 시간
   try{
-    // POST body, not query parameters. Apps Script response is opaque cross-origin.
-    // We do not show success until a separate read-only receipt check confirms DB save.
-    const body=new URLSearchParams({payload:JSON.stringify(data)}).toString();
-    const controller=new AbortController();
-    const postTimer=setTimeout(()=>controller.abort(),15000);
-    try{
-      await fetch(API_URL,{method:'POST',mode:'no-cors',credentials:'omit',headers:{'Content-Type':'application/x-www-form-urlencoded'},body,signal:controller.signal});
-    }catch(err){
-      // The POST may already have been received even if the redirect was blocked.
-      // Check receipt rather than sending the POST again.
-    }finally{clearTimeout(postTimer);}
-    const receipt=await waitForReceipt(data.token);
-    complete({receipt:receipt.receipt});
+    let confirmed=null;
+    const sent=await postReadable(data,20000);
+    if(sent.kind==='rejected'){
+      throw new SubmitError((sent.message||'입력 내용을 다시 확인해 주세요.')+' '+KEEP);
+    }
+    setSending(true,'저장 확인 중…');
+    if(sent.kind==='ok'){
+      // 서버가 저장 후 접수번호를 돌려줌 → 별도 조회로 시트에 실제로 있는지 한 번 더 확인
+      const check=await waitForReceipt(data.token,Math.min(deadline,Date.now()+12000));
+      if(check&&check.saved)confirmed=check;
+      else if(check&&check.saved===false)throw new SubmitError('저장 확인이 되지 않았습니다. '+KEEP+' '+RETRY_SAFE);
+      else confirmed={saved:true,receipt:sent.receipt}; // 조회만 네트워크 문제 → 서버의 저장 응답을 근거로 완료
+    }else{
+      // 응답을 못 받음: 이미 저장됐는지 먼저 확인 후, 안 됐으면 다른 방식으로 한 번 더 전송
+      confirmed=await waitForReceipt(data.token,Math.min(deadline,Date.now()+6000));
+      if(!(confirmed&&confirmed.saved)){
+        await postViaFrame(data,15000);
+        confirmed=await waitForReceipt(data.token,deadline);
+      }
+    }
+    if(!(confirmed&&confirmed.saved))throw new SubmitError('네트워크가 불안정해 접수를 확인하지 못했습니다. '+KEEP+' '+RETRY_SAFE);
+    clearDraft();
+    complete({receipt:confirmed.receipt});
   }catch(err){
     setSending(false);
-    fail(err.message||'접수 상태를 확인하지 못했습니다. 다시 제출하기 전 운영팀에 문의해 주세요.');
+    writeDraft({pending:true});
+    fail(err instanceof SubmitError?err.message:'접수 중 문제가 발생했습니다. '+KEEP+' '+RETRY_SAFE);
   }
 }
-function restore(msg){sending=false; $('#next').disabled=false; $('#prev').disabled=false; $('#closeForm').disabled=false; $('#next').textContent='지원서 제출하기'; fail(msg);} if(location.hash==='#application') start();
+// 이전에 제출 도중 창을 닫았다면, 다시 열었을 때 실제로 접수됐는지 확인합니다.
+async function resumePending(){
+  const d=readDraft(); if(!d||!d.pending||d.token!==token||sending||completed)return;
+  const r=await checkReceipt(d.token,8000);
+  if(r&&r.saved&&!completed&&!sending){clearDraft();complete({receipt:r.receipt});}
+}
+function restore(msg){setSending(false); fail(msg);} if(location.hash==='#application') start();
 window.addEventListener('hashchange',()=>{if(location.hash==='#application') start();});
 $('#next').addEventListener('click',()=>{if(sending) return; if(valid(step)){if(step<2) showStep(step+1); else submit();}}); form.addEventListener('submit',ev=>{ev.preventDefault(); if(!sending&&!completed) $('#next').click();});
 </script>
